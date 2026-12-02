@@ -3080,6 +3080,7 @@ function AdminOverview({
 function BulkCSVUploader({
   supabase,
   onSuccess,
+  onClose,
   dupIndex
 }) {
   const [file, setFile] = useState(null);
@@ -3090,6 +3091,15 @@ function BulkCSVUploader({
   const [step, setStep] = useState('pick');
   const [decisions, setDecisions] = useState({});
   const [dupPopup, setDupPopup] = useState(null);
+  useEffect(() => {
+    const k = e => {
+      if (e.key === 'Escape') {
+        if (dupPopup !== null) setDupPopup(null);else if (onClose) onClose();
+      }
+    };
+    window.addEventListener('keydown', k);
+    return () => window.removeEventListener('keydown', k);
+  }, [dupPopup]);
   const parseCSV = text => {
     const lines = text.trim().split(/\r?\n/);
     if (lines.length < 2) return [];
@@ -3232,10 +3242,16 @@ function BulkCSVUploader({
     className: "text-[9px] font-bold uppercase tracking-widest text-slate-400 mt-0.5"
   }, "Required: ", React.createElement("span", {
     className: "text-blue-400"
-  }, "customer_name, phone_number"))), step !== 'pick' && React.createElement("button", {
+  }, "customer_name, phone_number"))), React.createElement("div", {
+    className: "flex items-center gap-2"
+  }, step !== 'pick' && React.createElement("button", {
     onClick: reset,
     className: "text-[9px] font-black text-slate-400 hover:text-white bg-slate-800 px-3 py-1.5 rounded-xl uppercase tracking-widest transition"
-  }, "✕ Reset")), React.createElement("div", {
+  }, "Reset"), onClose && React.createElement("button", {
+    onClick: onClose,
+    "aria-label": "Close upload",
+    className: "w-8 h-8 rounded-full bg-slate-800 text-white font-black text-sm hover:bg-slate-700"
+  }, "✕"))), React.createElement("div", {
     className: "p-6"
   }, step === 'pick' && React.createElement("div", {
     className: "space-y-4"
@@ -3326,7 +3342,7 @@ function BulkCSVUploader({
     className: "flex-1 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-black py-3.5 rounded-2xl text-[10px] uppercase tracking-widest transition shadow-lg flex items-center justify-center gap-2"
   }, uploading ? React.createElement(React.Fragment, null, React.createElement("span", {
     className: "animate-spin inline-block"
-  }), " Uploading...") : `Upload ${willAdd} Leads`))), dupPopup !== null && rows[dupPopup] && React.createElement("div", {
+  }), " Uploading...") : `Upload ${willAdd} Leads`))), dupPopup !== null && rows[dupPopup] && React.createElement(Portal, null, React.createElement("div", {
     className: "fixed inset-0 z-[400] bg-black/60 flex items-center justify-center p-4",
     onClick: e => e.target === e.currentTarget && setDupPopup(null)
   }, React.createElement("div", {
@@ -3381,7 +3397,7 @@ function BulkCSVUploader({
       setDupPopup(null);
     },
     className: 'bw-btn flex-1 py-3 ' + (decisions[dupPopup] === 'add' ? 'on' : '')
-  }, "Add again"))))), step === 'done' && React.createElement("div", {
+  }, "Add again")))))), step === 'done' && React.createElement("div", {
     className: "flex flex-col items-center py-8 gap-3"
   }, React.createElement("div", {
     className: "text-5xl"
@@ -3506,7 +3522,10 @@ function getBucketForLead(l) {
   return 'new';
 }
 function filterLeadsByBucket(leads, bucket) {
-  if (bucket === 'all') return leads;
+  if (bucket === 'all') return leads.filter(l => {
+    const b = getBucketForLead(l);
+    return b !== 'on_hold' && b !== 'rejected';
+  });
   return leads.filter(l => getBucketForLead(l) === bucket);
 }
 const STATUS_OPTS = {
@@ -3569,8 +3588,12 @@ function topLineColor(l) {
   const s = l.lead_status;
   if (!s || s === 'Un called') return '#2563eb';
   if (s === 'RNR') return '#f97316';
-  if (s === 'Plan On Hold' || s === 'Rejected') return '#a1a1aa';
-  return '#16a34a';
+  if (s === 'Called') return '#16a34a';
+  if (s === 'Details Shared') return '#7c3aed';
+  if (s === 'SV Scheduled') return '#0891b2';
+  if (s === 'SV Done') return '#0d9488';
+  if (s === 'Converted') return '#ca8a04';
+  return '#a1a1aa';
 }
 const isBusyBlinking = (l, now = Date.now()) => {
   if (!l.busy_marked_at) return false;
@@ -3645,6 +3668,9 @@ async function claimLeadAtomic(leadId, agent) {
   const cur = await supabase.from('leads').select('psa_agent_name').eq('id', leadId).maybeSingle();
   return cur.data && cur.data.psa_agent_name || null;
 }
+const Portal = ({
+  children
+}) => ReactDOM.createPortal(children, document.body);
 function NotesPanel({
   session,
   onClose
@@ -3677,30 +3703,58 @@ function NotesPanel({
     });
     setState(error ? 'offline' : 'saved');
   }, [uid, email]);
+  const lastEdit = useRef(0);
+  const applyRemote = useCallback((note, ts) => {
+    if (typeof note !== 'string') return;
+    if (Date.now() - lastEdit.current < 1500) return;
+    setText(cur => {
+      if (cur === note) return cur;
+      try {
+        localStorage.setItem(LS, note);
+      } catch {}
+      return note;
+    });
+  }, [LS]);
   useEffect(() => {
-    (async () => {
-      if (!uid) return;
+    if (!uid) return;
+    let alive = true;
+    const pull = async () => {
       const {
         data
       } = await supabase.from('user_notes').select('note').eq('user_id', uid).maybeSingle();
-      if (data && typeof data.note === 'string') setText(cur => {
-        if (cur) return cur;
-        try {
-          localStorage.setItem(LS, data.note);
-        } catch {}
-        return data.note;
-      });
-    })();
+      if (alive && data) applyRemote(data.note);
+    };
+    pull();
+    let ch = null;
+    try {
+      ch = supabase.channel('user_notes_' + uid).on('postgres_changes', {
+        event: '*',
+        schema: 'public',
+        table: 'user_notes',
+        filter: 'user_id=eq.' + uid
+      }, payload => {
+        if (payload && payload.new) applyRemote(payload.new.note);
+      }).subscribe();
+    } catch {}
+    const poll = setInterval(pull, 6000);
     setTimeout(() => taRef.current && taRef.current.focus(), 50);
-  }, []);
+    return () => {
+      alive = false;
+      clearInterval(poll);
+      try {
+        ch && supabase.removeChannel(ch);
+      } catch {}
+    };
+  }, [uid]);
   const onChange = v => {
+    lastEdit.current = Date.now();
     setText(v);
     try {
       localStorage.setItem(LS, v);
     } catch {}
     setState('');
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => sync(v), 900);
+    timer.current = setTimeout(() => sync(v), 500);
   };
   const clearAll = () => {
     if (text && !window.confirm('Clear all your notes?')) return;
@@ -3713,33 +3767,33 @@ function NotesPanel({
     if (text !== undefined) sync(text);
     onClose();
   };
-  return React.createElement("div", {
+  return React.createElement(Portal, null, React.createElement("div", {
     className: "fixed top-0 left-0 right-0 z-[300] bg-white border-b border-zinc-300 shadow-xl flex flex-col",
     style: {
       height: '50vh',
       maxHeight: '50dvh'
     }
   }, React.createElement("div", {
-    className: "flex items-center justify-between px-4 py-3 border-b border-zinc-200"
-  }, React.createElement("div", {
-    className: "text-[11px] font-black uppercase tracking-widest text-zinc-900"
-  }, "My Notes"), React.createElement("div", {
-    className: "flex items-center gap-2"
+    className: "px-4 pt-3 pb-1 text-[11px] font-black uppercase tracking-widest text-zinc-900"
+  }, "My Notes"), React.createElement("textarea", {
+    ref: taRef,
+    value: text,
+    onChange: e => onChange(e.target.value),
+    placeholder: "Type your personal notes here...",
+    className: "flex-1 w-full px-4 py-2 text-sm font-medium text-zinc-900 outline-none resize-none bg-white"
+  }), React.createElement("div", {
+    className: "flex items-center justify-between px-4 py-2.5 border-t border-zinc-200"
   }, React.createElement("span", {
     className: "text-[9px] font-bold uppercase tracking-widest text-zinc-400"
-  }, state === 'saving' ? 'Saving' : state === 'saved' ? 'Saved' : state === 'offline' ? 'Saved on this device' : ''), React.createElement("button", {
+  }, state === 'saving' ? 'Saving' : state === 'saved' ? 'Saved' : state === 'offline' ? 'Saved on this device' : ''), React.createElement("div", {
+    className: "flex items-center gap-2"
+  }, React.createElement("button", {
     onClick: clearAll,
     className: "bw-btn"
   }, "Clear"), React.createElement("button", {
     onClick: close,
     className: "bw-btn bw-btn-dark"
-  }, "Close"))), React.createElement("textarea", {
-    ref: taRef,
-    value: text,
-    onChange: e => onChange(e.target.value),
-    placeholder: "Type your personal notes here...",
-    className: "flex-1 w-full p-4 text-sm font-medium text-zinc-900 outline-none resize-none bg-white"
-  }));
+  }, "Close")))));
 }
 function CallGoalBox({
   email,
@@ -3836,7 +3890,7 @@ function DeletePasswordModal({
     }
     onConfirm();
   };
-  return React.createElement("div", {
+  return React.createElement(Portal, null, React.createElement("div", {
     className: "fixed inset-0 z-[400] bg-black/60 flex items-center justify-center p-4",
     onClick: e => e.target === e.currentTarget && onClose()
   }, React.createElement("div", {
@@ -3866,7 +3920,7 @@ function DeletePasswordModal({
   }, "Cancel"), React.createElement("button", {
     onClick: go,
     className: "bw-btn bw-btn-dark flex-1"
-  }, "Delete"))));
+  }, "Delete")))));
 }
 function useRegLinks(session) {
   const [links, setLinks] = useState([]);
@@ -3983,7 +4037,7 @@ function CallOutcomeModal({
   const [reason, setReason] = useState(lead.reject_reason || '');
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  const repeatRnr = lead.lead_status === 'RNR' || (lead.rnr_count || 0) > 0 || lead.lead_status === 'Details Shared';
+  const repeatRnr = true;
   const wa = 'https://wa.me/91' + (lead.phone_number || '').replace(/\D/g, '').slice(-10);
   const options = getOutcomeValues(lead);
   const REASONS = ['Not Interested', 'No Response', 'Wrong Number', 'No Incoming Call', 'Budget Mismatch', 'Already Purchased', 'Location Not Suitable'];
@@ -4019,7 +4073,7 @@ function CallOutcomeModal({
     onClick: () => setStep('pick'),
     className: "text-[10px] font-bold uppercase tracking-widest text-zinc-400 hover:text-zinc-900"
   }, "Back");
-  return React.createElement("div", {
+  return React.createElement(Portal, null, React.createElement("div", {
     className: "fixed inset-0 z-[350] bg-black/60 flex items-end md:items-center justify-center",
     onClick: e => e.target === e.currentTarget && onClose()
   }, React.createElement("div", {
@@ -4154,7 +4208,7 @@ function CallOutcomeModal({
   }, "Open WhatsApp"), React.createElement("button", {
     onClick: onClose,
     className: "bw-btn w-full py-2.5"
-  }, "Close")))));
+  }, "Close"))))));
 }
 const CALLMODE_KEY = '__crm_callmode',
   RESUME_KEY = '__crm_resume',
@@ -4238,15 +4292,16 @@ function AdminApp() {
   const [outcomeLead, setOutcomeLead] = useState(null);
   const [selectedIds, setSelectedIds] = useState([]);
   const [showDeletePw, setShowDeletePw] = useState(false);
+  const [deleteIds, setDeleteIds] = useState([]);
   const [nowTick, setNowTick] = useState(Date.now());
   const [calls, setCalls] = useState(0);
   useEffect(() => {
-    const t = setInterval(() => setNowTick(Date.now()), 30000);
+    const t = setInterval(() => setNowTick(Date.now()), 10000);
     return () => clearInterval(t);
   }, []);
   const [priorityFilter, setPriorityFilter] = useState(__resume && __resume.priorityFilter || 'ALL');
   const [callTimeFilter, setCallTimeFilter] = useState(__resume && __resume.callTimeFilter || 'ALL');
-  const [showGreeting, setShowGreeting] = useState(!__resume);
+  const [showGreeting, setShowGreeting] = useState(true);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const prevLeadsRef = useRef(0);
   const propsLoadedRef = useRef(false);
@@ -4659,7 +4714,7 @@ function AdminApp() {
       alert('Only the admin can delete leads.');
       return;
     }
-    const ids = selectedIds.slice();
+    const ids = deleteIds.slice();
     if (!ids.length) return;
     const table = leadCategory === 'bulk' ? 'bulk_leads' : 'leads';
     const now = new Date().toISOString();
@@ -4676,7 +4731,8 @@ function AdminApp() {
       return;
     }
     setLeads(prev => prev.filter(l => !ids.includes(l.id)));
-    setSelectedIds([]);
+    setSelectedIds(cur => cur.filter(x => !ids.includes(x)));
+    setDeleteIds([]);
     setShowDeletePw(false);
     __lastRun['light'] = 0;
     fetchLightRows();
@@ -4985,7 +5041,11 @@ function AdminApp() {
     }
     return f;
   }, [filteredForCounts, leadBucket, searchTerm]);
-  const visibleLeads = displayedLeads.slice(0, visibleCount);
+  const visibleLeads = useMemo(() => {
+    const arr = displayedLeads.slice();
+    const busy = arr.filter(l => isBusyBlinking(l, nowTick));
+    return busy.length ? busy.concat(arr.filter(l => !isBusyBlinking(l, nowTick))).slice(0, visibleCount) : arr.slice(0, visibleCount);
+  }, [displayedLeads, visibleCount, nowTick]);
   const stats = useMemo(() => {
     const t = baseLeads.filter(l => l.lead_status !== 'Rejected');
     return {
@@ -5033,7 +5093,7 @@ function AdminApp() {
   const allSelected = visibleLeads.length > 0 && visibleLeads.every(l => selectedIds.includes(l.id));
   const inputCls = 'w-full border border-zinc-300 rounded-md px-2 py-1.5 text-[11px] font-bold outline-none focus:border-zinc-900 bg-white';
   return React.createElement("div", {
-    className: "min-h-screen flex flex-col animate-fadeIn"
+    className: "min-h-screen flex flex-col"
   }, selectedLead && React.createElement(LeadDetailModal, {
     lead: selectedLead,
     onClose: () => setSelectedLead(null),
@@ -5057,10 +5117,13 @@ function AdminApp() {
     onApply: p => applyOutcome(outcomeLead.lead, p),
     onClose: () => setOutcomeLead(null)
   }), showDeletePw && React.createElement(DeletePasswordModal, {
-    count: selectedIds.length,
+    count: deleteIds.length,
     onConfirm: softDeleteSelected,
-    onClose: () => setShowDeletePw(false)
-  }), menuOpen && React.createElement(React.Fragment, null, React.createElement("div", {
+    onClose: () => {
+      setShowDeletePw(false);
+      setDeleteIds([]);
+    }
+  }), menuOpen && React.createElement(Portal, null, React.createElement(React.Fragment, null, React.createElement("div", {
     className: "mobile-drawer-overlay",
     onClick: () => setMenuOpen(false)
   }), React.createElement("div", {
@@ -5162,19 +5225,7 @@ function AdminApp() {
     className: "bw-btn bw-btn-dark"
   }, l.name)))), React.createElement("div", {
     className: "space-y-2 pt-1"
-  }, React.createElement("button", {
-    type: "button",
-    role: "switch",
-    "aria-checked": callMode,
-    onClick: toggleCallMode,
-    className: "w-full flex items-center justify-between border border-zinc-300 rounded-lg px-3 py-2.5"
-  }, React.createElement("span", {
-    className: "text-[10px] font-black uppercase tracking-widest text-zinc-800"
-  }, "Call mode"), React.createElement("span", {
-    className: `relative w-9 h-5 rounded-full ${callMode ? 'bg-zinc-900' : 'bg-zinc-300'}`
-  }, React.createElement("span", {
-    className: `absolute top-[3px] left-[3px] w-[14px] h-[14px] bg-white rounded-full transition-transform ${callMode ? 'translate-x-[16px]' : ''}`
-  }))), deferredPrompt && React.createElement("button", {
+  }, deferredPrompt && React.createElement("button", {
     onClick: handleInstallClick,
     className: "bw-btn w-full py-2.5"
   }, "Install app"), sessionTimeLeft && React.createElement("div", {
@@ -5182,15 +5233,32 @@ function AdminApp() {
   }, "Session: ", sessionTimeLeft), React.createElement("button", {
     onClick: () => supabase.auth.signOut(),
     className: "bw-btn bw-btn-dark w-full py-3"
-  }, "Logout"))))), React.createElement("nav", {
+  }, "Logout")))))), React.createElement("nav", {
     className: "bg-white text-zinc-900 px-3 md:px-8 py-2.5 flex justify-between items-center sticky top-0 z-50 border-b border-zinc-200"
   }, React.createElement("h1", {
-    className: "font-black tracking-tight text-base md:text-lg uppercase"
-  }, "Horizon ", React.createElement("span", {
-    className: "text-zinc-500"
-  }, "CRM")), React.createElement("div", {
+    className: "font-black tracking-tight text-base md:text-lg uppercase",
+    style: {
+      background: 'linear-gradient(90deg,#2563eb,#7c3aed,#db2777,#f97316)',
+      WebkitBackgroundClip: 'text',
+      backgroundClip: 'text',
+      WebkitTextFillColor: 'transparent',
+      color: 'transparent'
+    }
+  }, "Horizon CRM"), React.createElement("div", {
     className: "flex gap-1.5 items-center"
   }, React.createElement("button", {
+    type: "button",
+    role: "switch",
+    "aria-checked": callMode,
+    onClick: toggleCallMode,
+    className: 'bw-btn flex items-center gap-1.5 ' + (callMode ? 'on' : ''),
+    title: "Call mode"
+  }, React.createElement("span", {
+    className: 'w-1.5 h-1.5 rounded-full ' + (callMode ? 'bg-green-400' : 'bg-zinc-400'),
+    style: {
+      background: callMode ? '#4ade80' : '#a1a1aa'
+    }
+  }), "Call"), React.createElement("button", {
     onClick: () => handleNavigate('dashboard', leadCategory),
     className: 'bw-btn ' + (view === 'dashboard' ? 'on' : '')
   }, "CRM"), React.createElement("button", {
@@ -5282,6 +5350,7 @@ function AdminApp() {
   }, "Cold"))), isAdminUser && leadCategory === 'bulk' && showBulkUpload && React.createElement(BulkCSVUploader, {
     supabase: supabase,
     dupIndex: dupIndex,
+    onClose: () => setShowBulkUpload(false),
     onSuccess: () => {
       setShowBulkUpload(false);
       fetchLeads();
@@ -5334,7 +5403,10 @@ function AdminApp() {
     className: "flex-1 text-[10px] font-bold text-zinc-400"
   }, selectedIds.length, " selected"), React.createElement("button", {
     disabled: !selectedIds.length,
-    onClick: () => setShowDeletePw(true),
+    onClick: () => {
+      setDeleteIds(selectedIds.slice());
+      setShowDeletePw(true);
+    },
     className: "bw-btn bw-btn-dark disabled:opacity-30"
   }, "Delete selected")), loading ? React.createElement("div", {
     className: "grid gap-2 md:grid-cols-2 xl:grid-cols-3"
@@ -5356,7 +5428,7 @@ function AdminApp() {
     const cb = cbOf(l);
     return React.createElement("div", {
       key: l.id,
-      className: "bg-white border border-zinc-200 rounded-lg overflow-hidden"
+      className: "bg-white border rounded-lg overflow-hidden " + (blink ? "border-red-400" : "border-zinc-200")
     }, React.createElement("div", {
       className: "bw-top",
       style: {
@@ -5378,9 +5450,10 @@ function AdminApp() {
     }, React.createElement("h3", {
       className: "font-black text-[12px] uppercase text-zinc-900 leading-tight truncate"
     }, l.customer_name), blink && React.createElement("span", {
-      className: "bw-dot bw-dot-red shrink-0",
-      title: "Busy: call back now"
-    }), rnr > 0 && React.createElement("span", {
+      className: "shrink-0 inline-flex items-center gap-1 text-[8px] font-black uppercase tracking-widest text-red-600"
+    }, React.createElement("span", {
+      className: "bw-dot bw-dot-red"
+    }), "Busy · call now"), rnr > 0 && React.createElement("span", {
       className: "shrink-0 text-[8px] font-black border border-zinc-400 text-zinc-700 rounded px-1"
     }, "RNR", rnr)), React.createElement("p", {
       className: "font-black text-zinc-700 text-[11px]"
@@ -5407,7 +5480,30 @@ function AdminApp() {
     }, "WhatsApp"), React.createElement("button", {
       onClick: () => setSelectedLead(l),
       className: "flex-1 border border-zinc-300 text-zinc-700 text-[9px] font-black uppercase tracking-widest py-1.5 rounded-md hover:bg-zinc-50"
-    }, "Detail"), l.lead_status === 'Details Shared' && React.createElement("button", {
+    }, "Detail"), isAdminUser && userEmail === ADMIN_EMAIL && React.createElement("button", {
+      onClick: () => {
+        setDeleteIds([l.id]);
+        setShowDeletePw(true);
+      },
+      title: "Delete lead",
+      className: "shrink-0 border border-zinc-300 text-zinc-500 hover:text-zinc-900 hover:bg-zinc-50 rounded-md px-1.5 py-1.5",
+      "aria-label": "Delete lead"
+    }, React.createElement("svg", {
+      width: "12",
+      height: "12",
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: "2",
+      strokeLinecap: "round",
+      strokeLinejoin: "round"
+    }, React.createElement("path", {
+      d: "M3 6h18"
+    }), React.createElement("path", {
+      d: "M8 6V4h8v2"
+    }), React.createElement("path", {
+      d: "M19 6l-1 14H6L5 6"
+    }))), l.lead_status === 'Details Shared' && React.createElement("button", {
       onClick: () => !l.is_registered && updateLead(l, 'is_registered', true),
       title: l.is_registered ? 'Lead registered' : 'Mark lead registered',
       style: l.is_registered ? {
@@ -5497,7 +5593,7 @@ function AdminApp() {
     supabase: supabase,
     editingProp: editingProp,
     setView: handleNavigate
-  })), showManualModal && React.createElement("div", {
+  })), showManualModal && React.createElement(Portal, null, React.createElement("div", {
     className: "fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-[100] flex items-end md:items-center justify-center p-0 md:p-4",
     onClick: e => e.target === e.currentTarget && setShowManualModal(false)
   }, React.createElement("div", {
@@ -5525,7 +5621,7 @@ function AdminApp() {
       setShowManualModal(false);
       fetchLeads();
     }
-  })))));
+  }))))));
 }
 const root = ReactDOM.createRoot(document.getElementById('root'));
 root.render(React.createElement(AdminApp, null));
