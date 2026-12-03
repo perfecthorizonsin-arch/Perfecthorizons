@@ -3605,6 +3605,12 @@ const isBusyBlinking = (l, now = Date.now()) => {
   const t = new Date(l.busy_marked_at).getTime();
   return now >= t + 15 * 60000 && now < t + 25 * 60000;
 };
+const VAPID_PUBLIC_KEY = 'BBgzmTxOtSJ1hl5VYhlBRAqeG-g5omrykZRiXM25VIulBFo3ZsMnZQQZV2p8bid8AG3ZiSbH9WDWkn0BpFWAhL0';
+const b64ToU8 = b64 => {
+  const pad = '='.repeat((4 - b64.length % 4) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
+};
 const __inflight = {};
 const __lastRun = {};
 function coalesce(key, fn, minGapMs = 0) {
@@ -4283,7 +4289,13 @@ function AdminApp() {
   const [selectedProp, setSelectedProp] = useState(null);
   const [selectedLead, setSelectedLead] = useState(null);
   const [visibleCount, setVisibleCount] = useState(__resume && __resume.visibleCount || 50);
-  const [searchTerm, setSearchTerm] = useState(__resume && __resume.searchTerm || "");
+  const [searchTerm, setSearchTerm] = useState(() => {
+    try {
+      const q = new URLSearchParams(location.search).get('q');
+      if (q) return q;
+    } catch {}
+    return __resume && __resume.searchTerm || '';
+  });
   const [deferredPrompt, setDeferredPrompt] = useState(null);
   const [sessionTimeLeft, setSessionTimeLeft] = useState('');
   const [leadBucket, setLeadBucket] = useState(__resume && __resume.leadBucket || 'new');
@@ -4565,7 +4577,7 @@ function AdminApp() {
     const h = setTimeout(async () => {
       const q = t.replace(/[%,()*\\]/g, ' ').trim();
       const digits = t.replace(/\D/g, '');
-      const parts = ['customer_name.ilike.%' + q + '%', 'phone_number.ilike.%' + q + '%', 'project_interested_in.ilike.%' + q + '%'];
+      const parts = ['customer_name.ilike.%' + q + '%', 'phone_number.ilike.%' + q + '%', 'project_interested_in.ilike.%' + q + '%', 'add_note.ilike.%' + q + '%'];
       if (digits.length >= 3) parts.push('phone_number.ilike.%' + digits + '%');
       const orStr = parts.join(',');
       const run = tb => sbRetry(() => supabase.from(tb).select('*').or('is_hidden.is.null,is_hidden.eq.false').or(orStr).order('created_at', {
@@ -5111,7 +5123,7 @@ function AdminApp() {
     let f = filterLeadsByBucket(filteredForCounts, leadBucket);
     if (searchTerm.trim()) {
       const t = searchTerm.toLowerCase();
-      f = f.filter(l => (l.customer_name || '').toLowerCase().includes(t) || (l.phone_number || '').toLowerCase().includes(t) || (l.project_interested_in || '').toLowerCase().includes(t));
+      f = f.filter(l => (l.customer_name || '').toLowerCase().includes(t) || (l.phone_number || '').toLowerCase().includes(t) || (l.project_interested_in || '').toLowerCase().includes(t) || (l.add_note || '').toLowerCase().includes(t));
     }
     return f;
   }, [filteredForCounts, leadBucket, searchTerm, searchRes, isSearching, isAdminUser, summaryAgent, agentName]);
@@ -5136,6 +5148,114 @@ function AdminApp() {
   const filterActive = scheduleSel.length > 0 || projectFilter !== 'ALL' || priorityFilter !== 'ALL' || callTimeFilter !== 'ALL';
   const rowBlink = scheduleSel.includes('TODAY_CB') && todayLeft === 0 || scheduleSel.includes('MISSED_CB') && missedCount > 0 || filterActive && filteredForCounts.some(todayCbOpen);
   const bucketBlink = bid => filterLeadsByBucket(filteredForCounts, bid).some(l => scheduleSel.includes('TODAY_CB') && todayCbOpen(l) || isBusyBlinking(l, nowTick));
+  const [pushState, setPushState] = useState('checking');
+  const refreshPush = async () => {
+    try {
+      if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) return setPushState('unsupported');
+      if (VAPID_PUBLIC_KEY.startsWith('PASTE')) return setPushState('unconfigured');
+      if (Notification.permission === 'denied') return setPushState('blocked');
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      setPushState(sub && Notification.permission === 'granted' ? 'on' : 'off');
+      if (sub && session) savePushSub(sub);
+    } catch {
+      setPushState('unsupported');
+    }
+  };
+  const savePushSub = async sub => {
+    const j = sub.toJSON();
+    await supabase.from('push_subscriptions').upsert({
+      endpoint: j.endpoint,
+      user_id: session.user.id,
+      email: userEmail,
+      agent_name: isAdminUser ? ADMIN_AGENT_NAME || 'Admin' : agentName,
+      p256dh: j.keys.p256dh,
+      auth: j.keys.auth,
+      user_agent: navigator.userAgent.slice(0, 200)
+    }, {
+      onConflict: 'endpoint'
+    });
+  };
+  const enablePush = async () => {
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') return setPushState(perm === 'denied' ? 'blocked' : 'off');
+      const reg = await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: b64ToU8(VAPID_PUBLIC_KEY)
+      });
+      await savePushSub(sub);
+      setPushState('on');
+      reg.showNotification('Reminders are on', {
+        body: 'You will get call-back and Busy reminders on this phone.',
+        icon: './icon-192.png',
+        tag: 'reminders-on'
+      });
+    } catch (e) {
+      alert('Could not enable reminders: ' + (e && e.message || e));
+      setPushState('off');
+    }
+  };
+  const disablePush = async () => {
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        await supabase.from('push_subscriptions').delete().eq('endpoint', sub.endpoint);
+        await sub.unsubscribe();
+      }
+    } catch {}
+    setPushState('off');
+  };
+  useEffect(() => {
+    if (session && (isAdminUser || isKnownAgent)) refreshPush();
+  }, [session, agentName]);
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const h = e => {
+      if (e.data && e.data.type === 'open-lead' && e.data.q) {
+        setSearchTerm(e.data.q);
+        setShowNotes(false);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', h);
+    return () => navigator.serviceWorker.removeEventListener('message', h);
+  }, []);
+  useEffect(() => {
+    if (!session || pushState === 'on' || !('Notification' in window) || Notification.permission !== 'granted') return;
+    const fired = new Set();
+    const fire = async (key, title, body, q) => {
+      if (fired.has(key)) return;
+      fired.add(key);
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        reg.showNotification(title, {
+          body,
+          tag: key,
+          icon: './icon-192.png',
+          data: {
+            url: './admin.html?q=' + encodeURIComponent(q)
+          }
+        });
+      } catch {}
+    };
+    const tick = () => {
+      const nowMs = Date.now();
+      const nowS = ymdhmLocal(new Date(nowMs));
+      const lo = ymdhmLocal(new Date(nowMs - 15 * 60000));
+      leadsRef.current.forEach(l => {
+        if (isGone(l) || ['Rejected', 'Converted'].includes(l.lead_status)) return;
+        const cb = cbOf(l).slice(0, 16);
+        if (cb && cb <= nowS && cb >= lo) fire('cb-' + (l.__table || 'x') + '-' + l.id + '-' + cb, 'Call back now: ' + (l.customer_name || 'Lead'), (l.phone_number || '') + (l.project_interested_in ? ' · ' + l.project_interested_in : ''), l.phone_number || '');
+        if (isBusyBlinking(l, nowMs)) fire('busy-' + (l.__table || 'x') + '-' + l.id + '-' + l.busy_marked_at, 'Busy lead: call again', (l.customer_name || 'Lead') + ' · ' + (l.phone_number || ''), l.phone_number || '');
+      });
+    };
+    tick();
+    const t = setInterval(tick, 20000);
+    return () => clearInterval(t);
+  }, [session, pushState]);
   const handleStatusChange = (l, newStatus) => {
     setOutcomeLead({
       lead: l,
@@ -5299,7 +5419,21 @@ function AdminApp() {
     className: "bw-btn bw-btn-dark"
   }, l.name)))), React.createElement("div", {
     className: "space-y-2 pt-1"
-  }, deferredPrompt && React.createElement("button", {
+  }, pushState !== 'unsupported' && pushState !== 'checking' && React.createElement("div", {
+    className: "border border-zinc-300 rounded-lg px-3 py-2.5"
+  }, React.createElement("div", {
+    className: "flex items-center justify-between gap-2"
+  }, React.createElement("span", {
+    className: "text-[10px] font-black uppercase tracking-widest text-zinc-800"
+  }, "Reminders"), pushState === 'on' && React.createElement("button", {
+    onClick: disablePush,
+    className: "bw-btn"
+  }, "Turn off"), pushState === 'off' && React.createElement("button", {
+    onClick: enablePush,
+    className: "bw-btn bw-btn-dark"
+  }, "Enable")), React.createElement("div", {
+    className: "text-[10px] font-semibold text-zinc-500 mt-1"
+  }, pushState === 'on' && 'On. Call-back time and Busy reminders reach this phone even when the app is closed.', pushState === 'off' && 'Get a notification at each call-back time and when a Busy lead is ready to call again.', pushState === 'blocked' && 'Notifications are blocked. Allow them in the browser site settings, then reopen the app.', pushState === 'unconfigured' && 'Not set up yet (VAPID key missing in admin.html).')), deferredPrompt && React.createElement("button", {
     onClick: handleInstallClick,
     className: "bw-btn w-full py-2.5"
   }, "Install app"), sessionTimeLeft && React.createElement("div", {
@@ -5454,7 +5588,7 @@ function AdminApp() {
     className: "relative"
   }, React.createElement("input", {
     type: "text",
-    placeholder: "Search name, phone or project...",
+    placeholder: "Search name, phone, project or notes...",
     value: searchTerm,
     onChange: e => setSearchTerm(e.target.value),
     className: "w-full p-3 pr-24 bg-white border border-zinc-300 rounded-lg text-xs font-bold outline-none focus:border-zinc-900"
@@ -5651,7 +5785,9 @@ function AdminApp() {
       className: inputCls,
       value: l.site_visit_done_at || '',
       onChange: e => updateLead(l, 'site_visit_done_at', e.target.value)
-    })), !un && React.createElement("div", {
+    })), isSearching && l.add_note && l.add_note.toLowerCase().includes(searchTerm.trim().toLowerCase()) && React.createElement("div", {
+      className: "text-[9px] font-semibold text-zinc-500 border border-zinc-200 rounded px-1.5 py-1 truncate"
+    }, "Note: ", l.add_note), !un && React.createElement("div", {
       className: "pt-1.5 border-t border-zinc-100 space-y-1.5"
     }, React.createElement("div", {
       className: "bg-zinc-50 p-2 rounded-md h-12 overflow-y-auto text-[9px] font-medium whitespace-pre-wrap history-scroll border border-zinc-200 leading-relaxed text-zinc-500"
