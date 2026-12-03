@@ -1,10 +1,8 @@
 // Horizon CRM — Service Worker
-// Minimal, safe SW: precaches the app shell and falls back to network for
-// everything else. Chrome's installability check requires a registered SW
-// with a fetch event listener — that's the main thing this file provides.
-// Bump CACHE_NAME whenever admin.html changes so clients pick up the new
-// version instead of serving a stale cached copy.
-const CACHE_NAME = 'horizon-crm-shell-v2';
+// Precaches the app shell, falls back to network for everything else, and shows
+// Web Push reminders (call-back time, Busy lead ready to call again).
+// Bump CACHE_NAME whenever admin.html changes so clients pick up the new version.
+const CACHE_NAME = 'horizon-crm-shell-v3';
 const APP_SHELL = [
   './admin.html',
   './manifest.json',
@@ -32,9 +30,7 @@ self.addEventListener('activate', (event) => {
 
 // Network-first for navigation/HTML so admins always get the latest build;
 // cache-first for static shell assets; everything else (Supabase API calls,
-// CDN scripts, Google Drive images) just passes straight through to the
-// network untouched — this SW intentionally does not intercept or cache
-// API/data requests.
+// CDN scripts, Google Drive images) passes straight through to the network.
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -55,6 +51,38 @@ self.addEventListener('fetch', (event) => {
       caches.match(req).then((cached) => cached || fetch(req))
     );
   }
-  // All other requests (Supabase, CDNs, Drive images, Google Apps Script):
-  // not intercepted, goes straight to network as normal.
+});
+
+// ── Web Push ────────────────────────────────────────────────────────────────
+// Payload (JSON): { title, body, url, tag }
+self.addEventListener('push', (event) => {
+  let data = {};
+  try { data = event.data ? event.data.json() : {}; } catch (e) { data = { title: 'Horizon CRM', body: event.data ? event.data.text() : '' }; }
+  const title = data.title || 'Horizon CRM';
+  event.waitUntil(self.registration.showNotification(title, {
+    body: data.body || '',
+    tag: data.tag || undefined,          // same tag replaces an older notification (no duplicates)
+    renotify: !!data.tag,
+    icon: './icon-192.png',
+    badge: './icon-192.png',
+    vibrate: [200, 100, 200],
+    requireInteraction: true,
+    data: { url: data.url || './admin.html' }
+  }));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const target = new URL((event.notification.data && event.notification.data.url) || './admin.html', self.registration.scope).href;
+  const q = new URL(target).searchParams.get('q');
+  event.waitUntil((async () => {
+    const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    const open = all.find((c) => c.url.startsWith(self.registration.scope));
+    if (open) {
+      await open.focus();
+      if (q) open.postMessage({ type: 'open-lead', q });
+      return;
+    }
+    await self.clients.openWindow(target);
+  })());
 });
