@@ -3605,7 +3605,7 @@ const isBusyBlinking = (l, now = Date.now()) => {
   const t = new Date(l.busy_marked_at).getTime();
   return now >= t + 15 * 60000 && now < t + 25 * 60000;
 };
-const VAPID_PUBLIC_KEY = 'PASTE_VAPID_PUBLIC_KEY_HERE';
+const VAPID_PUBLIC_KEY = 'BBtvLK4XyIurfWR_4aA79U9Tt82V_Mb5_a_VV-noVvge1AqabPMBUyWBV_Q2EGLfS7KFBOspoDlCV0ZVWLDqVWw';
 const b64ToU8 = b64 => {
   const pad = '='.repeat((4 - b64.length % 4) % 4);
   const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
