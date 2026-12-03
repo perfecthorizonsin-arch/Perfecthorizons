@@ -3605,7 +3605,7 @@ const isBusyBlinking = (l, now = Date.now()) => {
   const t = new Date(l.busy_marked_at).getTime();
   return now >= t + 15 * 60000 && now < t + 25 * 60000;
 };
-const VAPID_PUBLIC_KEY = 'BBgzmTxOtSJ1hl5VYhlBRAqeG-g5omrykZRiXM25VIulBFo3ZsMnZQQZV2p8bid8AG3ZiSbH9WDWkn0BpFWAhL0';
+const VAPID_PUBLIC_KEY = 'PASTE_VAPID_PUBLIC_KEY_HERE';
 const b64ToU8 = b64 => {
   const pad = '='.repeat((4 - b64.length % 4) % 4);
   const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
@@ -4032,6 +4032,244 @@ function RegistrationLinksAdmin({
     "aria-label": 'Remove ' + l.name
   }, "✕")))));
 }
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const DAYNAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const fmtPicked = v => {
+  if (!v) return '';
+  const [d, t] = v.split('T');
+  const [y, m, dd] = d.split('-').map(Number);
+  const dt = new Date(y, m - 1, dd);
+  let out = DAYNAMES[dt.getDay()].slice(0, 3) + ', ' + dd + ' ' + MONTHS[m - 1].slice(0, 3) + (y !== new Date().getFullYear() ? ' ' + y : '');
+  if (t) {
+    let [h, mi] = t.split(':').map(Number);
+    const ap = h >= 12 ? 'PM' : 'AM';
+    h = h % 12 || 12;
+    out += ' · ' + h + ':' + pad2(mi) + ' ' + ap;
+  }
+  return out;
+};
+function DateTimePicker({
+  value,
+  dateOnly,
+  allowPast,
+  title,
+  onSave,
+  onClose
+}) {
+  const now = new Date();
+  const initDate = value ? value.slice(0, 10) : '';
+  const base = initDate ? new Date(+initDate.slice(0, 4), +initDate.slice(5, 7) - 1, +initDate.slice(8, 10)) : now;
+  const [vy, setVy] = useState(base.getFullYear());
+  const [vm, setVm] = useState(base.getMonth());
+  const [sel, setSel] = useState(initDate);
+  const t0 = value && value.length >= 16 ? value.slice(11, 16) : null;
+  const nextHour = (now.getHours() + 1) % 24;
+  const [hh24, mm0] = t0 ? t0.split(':').map(Number) : [nextHour < 9 ? 10 : nextHour, 0];
+  const [hour, setHour] = useState(hh24 % 12 || 12);
+  const [min, setMin] = useState(mm0 - mm0 % 5);
+  const [ap, setAp] = useState(hh24 >= 12 ? 'PM' : 'AM');
+  const todayS = ymdLocal(now);
+  const first = new Date(vy, vm, 1);
+  const lead = (first.getDay() + 6) % 7;
+  const dim = new Date(vy, vm + 1, 0).getDate();
+  const cells = [];
+  for (let i = 0; i < lead; i++) cells.push(null);
+  for (let d = 1; d <= dim; d++) cells.push(d);
+  const go = n => {
+    let m = vm + n,
+      y = vy;
+    if (m < 0) {
+      m = 11;
+      y--;
+    }
+    if (m > 11) {
+      m = 0;
+      y++;
+    }
+    setVm(m);
+    setVy(y);
+  };
+  const h24 = hour % 12 + (ap === 'PM' ? 12 : 0);
+  const out = sel ? dateOnly ? sel : sel + 'T' + pad2(h24) + ':' + pad2(min) : '';
+  const chips = [[10, 0, 'AM'], [12, 0, 'PM'], [3, 0, 'PM'], [5, 0, 'PM'], [7, 0, 'PM']];
+  useEffect(() => {
+    const k = e => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', k);
+    return () => window.removeEventListener('keydown', k);
+  }, []);
+  const inPast = out && !allowPast && (dateOnly ? out < todayS : out < ymdhmLocal(now));
+  return React.createElement(Portal, null, React.createElement("div", {
+    className: "fixed inset-0 z-[450] bg-black/60 flex items-center justify-center p-3",
+    onClick: e => e.target === e.currentTarget && onClose()
+  }, React.createElement("div", {
+    className: "bg-white rounded-2xl w-full max-w-sm border border-zinc-300 flex flex-col",
+    style: {
+      maxHeight: '96vh'
+    }
+  }, React.createElement("div", {
+    className: "flex items-center justify-between px-4 pt-3 pb-1"
+  }, React.createElement("div", {
+    className: "text-[11px] font-black uppercase tracking-widest text-zinc-900"
+  }, title || (dateOnly ? 'Pick a date' : 'Pick date and time')), React.createElement("button", {
+    onClick: onClose,
+    className: "text-zinc-400 hover:text-zinc-900 font-black"
+  }, "✕")), React.createElement("div", {
+    className: "overflow-y-auto px-4 pb-2"
+  }, React.createElement("div", {
+    className: "flex items-center justify-between py-2"
+  }, React.createElement("button", {
+    onClick: () => go(-1),
+    className: "w-9 h-9 rounded-full border border-zinc-300 font-black text-zinc-700",
+    "aria-label": "Previous month"
+  }, "‹"), React.createElement("div", {
+    className: "text-sm font-black text-zinc-900"
+  }, MONTHS[vm], " ", vy), React.createElement("button", {
+    onClick: () => go(1),
+    className: "w-9 h-9 rounded-full border border-zinc-300 font-black text-zinc-700",
+    "aria-label": "Next month"
+  }, "›")), React.createElement("div", {
+    className: "grid grid-cols-7 gap-1 text-center"
+  }, DOW.map(d => React.createElement("div", {
+    key: d,
+    className: "text-[9px] font-black uppercase tracking-widest text-zinc-400 py-1"
+  }, d)), cells.map((d, i) => {
+    if (!d) return React.createElement("div", {
+      key: 'e' + i
+    });
+    const ds = vy + '-' + pad2(vm + 1) + '-' + pad2(d);
+    const isSel = ds === sel,
+      isToday = ds === todayS,
+      past = !allowPast && ds < todayS;
+    return React.createElement("button", {
+      key: ds,
+      disabled: past,
+      onClick: () => setSel(ds),
+      className: 'h-11 rounded-lg text-sm font-bold ' + (isSel ? 'bg-zinc-900 text-white' : past ? 'text-zinc-300' : 'text-zinc-900 hover:bg-zinc-100') + (isToday && !isSel ? ' border border-zinc-900' : ' border border-transparent'),
+      style: isSel ? {
+        background: '#111',
+        color: '#fff'
+      } : undefined
+    }, d);
+  })), React.createElement("div", {
+    className: "flex justify-between mt-2"
+  }, React.createElement("button", {
+    onClick: () => {
+      setSel(todayS);
+      setVy(now.getFullYear());
+      setVm(now.getMonth());
+    },
+    className: "bw-btn"
+  }, "Today"), React.createElement("button", {
+    onClick: () => {
+      const t = new Date(now.getTime() + 86400000);
+      setSel(ymdLocal(t));
+      setVy(t.getFullYear());
+      setVm(t.getMonth());
+    },
+    className: "bw-btn"
+  }, "Tomorrow")), !dateOnly && React.createElement("div", {
+    className: "mt-4 pt-3 border-t border-zinc-200"
+  }, React.createElement("div", {
+    className: "text-[9px] font-black uppercase tracking-widest text-zinc-400 mb-2"
+  }, "Time"), React.createElement("div", {
+    className: "flex flex-wrap gap-1.5 mb-2"
+  }, chips.map(([h, m, a]) => React.createElement("button", {
+    key: h + a,
+    onClick: () => {
+      setHour(h);
+      setMin(m);
+      setAp(a);
+    },
+    className: 'bw-btn ' + (hour === h && min === m && ap === a ? 'on' : '')
+  }, h, ":", pad2(m), " ", a))), React.createElement("div", {
+    className: "flex items-center gap-2"
+  }, React.createElement("select", {
+    value: hour,
+    onChange: e => setHour(+e.target.value),
+    className: "flex-1 border border-zinc-300 rounded-lg px-2 py-2.5 text-sm font-bold bg-white"
+  }, [...Array(12)].map((_, i) => React.createElement("option", {
+    key: i + 1,
+    value: i + 1
+  }, i + 1))), React.createElement("span", {
+    className: "font-black"
+  }, ":"), React.createElement("select", {
+    value: min,
+    onChange: e => setMin(+e.target.value),
+    className: "flex-1 border border-zinc-300 rounded-lg px-2 py-2.5 text-sm font-bold bg-white"
+  }, [...Array(12)].map((_, i) => React.createElement("option", {
+    key: i,
+    value: i * 5
+  }, pad2(i * 5)))), React.createElement("div", {
+    className: "flex border border-zinc-300 rounded-lg overflow-hidden"
+  }, ['AM', 'PM'].map(a => React.createElement("button", {
+    key: a,
+    onClick: () => setAp(a),
+    className: 'px-3 py-2.5 text-xs font-black ' + (ap === a ? 'bg-zinc-900 text-white' : 'bg-white text-zinc-700'),
+    style: ap === a ? {
+      background: '#111',
+      color: '#fff'
+    } : undefined
+  }, a)))))), React.createElement("div", {
+    className: "px-4 py-3 border-t border-zinc-200"
+  }, React.createElement("div", {
+    className: "text-xs font-black text-zinc-900 text-center mb-2 min-h-[16px]"
+  }, out ? DAYNAMES[new Date(+out.slice(0, 4), +out.slice(5, 7) - 1, +out.slice(8, 10)).getDay()] + ', ' + fmtPicked(out).replace(/^[A-Za-z]+, /, '') : 'Select a date', inPast ? ' (in the past)' : ''), React.createElement("div", {
+    className: "flex gap-2"
+  }, React.createElement("button", {
+    onClick: onClose,
+    className: "bw-btn flex-1 py-3"
+  }, "Cancel"), React.createElement("button", {
+    disabled: !out || inPast,
+    onClick: () => {
+      onSave(out);
+      onClose();
+    },
+    className: "bw-btn bw-btn-dark flex-1 py-3 disabled:opacity-30"
+  }, "Set"))))));
+}
+function PickerField({
+  value,
+  onChange,
+  dateOnly,
+  allowPast,
+  title,
+  className
+}) {
+  const [open, setOpen] = useState(false);
+  return React.createElement(React.Fragment, null, React.createElement("button", {
+    type: "button",
+    onClick: () => setOpen(true),
+    className: (className || 'w-full border border-zinc-300 rounded-md px-2 py-1.5 text-[11px] font-bold bg-white') + ' text-left flex items-center justify-between gap-2'
+  }, React.createElement("span", {
+    className: value ? 'text-zinc-900' : 'text-zinc-400'
+  }, value ? fmtPicked(value) : dateOnly ? 'Pick a date' : 'Pick date and time'), React.createElement("svg", {
+    width: "14",
+    height: "14",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: "2",
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    className: "shrink-0 text-zinc-500"
+  }, React.createElement("rect", {
+    x: "3",
+    y: "4",
+    width: "18",
+    height: "18",
+    rx: "2"
+  }), React.createElement("path", {
+    d: "M16 2v4M8 2v4M3 10h18"
+  }))), open && React.createElement(DateTimePicker, {
+    value: value,
+    dateOnly: dateOnly,
+    allowPast: allowPast,
+    title: title,
+    onSave: onChange,
+    onClose: () => setOpen(false)
+  }));
+}
 function CallOutcomeModal({
   lead,
   preset,
@@ -4130,11 +4368,11 @@ function CallOutcomeModal({
     className: "text-[11px] font-black uppercase tracking-widest text-zinc-900 mb-1"
   }, "Call-back date"), status === 'RNR' && rnrKind === 'Busy' && React.createElement("div", {
     className: "text-[10px] font-semibold text-zinc-500 mb-2"
-  }, "A blinking reminder starts 15 minutes from now and lasts 10 minutes."), React.createElement("input", {
-    type: "datetime-local",
+  }, "A blinking reminder starts 15 minutes from now and lasts 10 minutes."), React.createElement(PickerField, {
     value: callback,
-    onChange: e => setCallback(e.target.value),
-    className: "w-full border border-zinc-300 rounded-lg px-3 py-2.5 text-sm font-bold outline-none focus:border-zinc-900"
+    onChange: setCallback,
+    title: "Call-back date and time",
+    className: "w-full border border-zinc-300 rounded-lg px-3 py-2.5 text-sm font-bold bg-white"
   }), React.createElement("div", {
     className: "flex gap-2 mt-3"
   }, React.createElement("button", {
@@ -4153,18 +4391,20 @@ function CallOutcomeModal({
     className: "space-y-2"
   }, React.createElement("div", {
     className: "text-[11px] font-black uppercase tracking-widest text-zinc-900"
-  }, status === 'SV Scheduled' ? 'Site visit date' : 'Visit done date'), React.createElement("input", {
-    type: "date",
+  }, status === 'SV Scheduled' ? 'Site visit date' : 'Visit done date'), React.createElement(PickerField, {
+    dateOnly: true,
+    allowPast: status === 'SV Done',
     value: status === 'SV Scheduled' ? siteDate : doneDate,
-    onChange: e => status === 'SV Scheduled' ? setSiteDate(e.target.value) : setDoneDate(e.target.value),
-    className: "w-full border border-zinc-300 rounded-lg px-3 py-2.5 text-sm font-bold outline-none focus:border-zinc-900"
+    onChange: v => status === 'SV Scheduled' ? setSiteDate(v) : setDoneDate(v),
+    title: status === 'SV Scheduled' ? 'Site visit date' : 'Visit done date',
+    className: "w-full border border-zinc-300 rounded-lg px-3 py-2.5 text-sm font-bold bg-white"
   }), React.createElement("div", {
     className: "text-[11px] font-black uppercase tracking-widest text-zinc-900 pt-1"
-  }, "Call-back date (optional)"), React.createElement("input", {
-    type: "datetime-local",
+  }, "Call-back date (optional)"), React.createElement(PickerField, {
     value: callback,
-    onChange: e => setCallback(e.target.value),
-    className: "w-full border border-zinc-300 rounded-lg px-3 py-2.5 text-sm font-bold outline-none focus:border-zinc-900"
+    onChange: setCallback,
+    title: "Call-back date and time",
+    className: "w-full border border-zinc-300 rounded-lg px-3 py-2.5 text-sm font-bold bg-white"
   }), React.createElement("button", {
     disabled: (status === 'SV Scheduled' ? !siteDate : !doneDate) || saving,
     onClick: () => finish(),
@@ -5766,25 +6006,28 @@ function AdminApp() {
       value: a.value
     }, a.label.trim()))), ['Called', 'RNR', 'Details Shared', 'SV Done'].includes(l.lead_status) && React.createElement("div", null, React.createElement("label", {
       className: "text-[8px] font-black uppercase tracking-widest text-zinc-400"
-    }, "Call back", !cb ? ' (set a date to move to open)' : ''), React.createElement("input", {
-      type: "datetime-local",
+    }, "Call back", !cb ? ' (set a date to move to open)' : ''), React.createElement(PickerField, {
       className: inputCls,
       value: cb ? cb.slice(0, 16) : '',
-      onChange: e => updateLead(l, 'follow_up_at', e.target.value)
+      onChange: v => updateLead(l, 'follow_up_at', v),
+      title: "Call-back date and time"
     })), l.lead_status === 'SV Scheduled' && React.createElement("div", null, React.createElement("label", {
       className: "text-[8px] font-black uppercase tracking-widest text-zinc-400"
-    }, "Site visit date"), React.createElement("input", {
-      type: "date",
+    }, "Site visit date"), React.createElement(PickerField, {
+      dateOnly: true,
       className: inputCls,
       value: l.site_visit_at || '',
-      onChange: e => updateLead(l, 'site_visit_at', e.target.value)
+      onChange: v => updateLead(l, 'site_visit_at', v),
+      title: "Site visit date"
     })), l.lead_status === 'SV Done' && React.createElement("div", null, React.createElement("label", {
       className: "text-[8px] font-black uppercase tracking-widest text-zinc-400"
-    }, "Visit done date"), React.createElement("input", {
-      type: "date",
+    }, "Visit done date"), React.createElement(PickerField, {
+      dateOnly: true,
+      allowPast: true,
       className: inputCls,
       value: l.site_visit_done_at || '',
-      onChange: e => updateLead(l, 'site_visit_done_at', e.target.value)
+      onChange: v => updateLead(l, 'site_visit_done_at', v),
+      title: "Visit done date"
     })), isSearching && l.add_note && l.add_note.toLowerCase().includes(searchTerm.trim().toLowerCase()) && React.createElement("div", {
       className: "text-[9px] font-semibold text-zinc-500 border border-zinc-200 rounded px-1.5 py-1 truncate"
     }, "Note: ", l.add_note), !un && React.createElement("div", {
