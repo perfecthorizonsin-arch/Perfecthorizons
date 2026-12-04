@@ -2439,6 +2439,23 @@ function ManualLeadForm({
     className: "animate-spin inline-block"
   }), " Injecting...") : ' Inject Lead'));
 }
+const visInterval = (fn, ms) => setInterval(() => {
+  if (document.visibilityState === 'visible') fn();
+}, ms);
+async function fetchUnreadCount(agentName, fromSender) {
+  try {
+    const {
+      count,
+      error
+    } = await supabase.from('agent_messages').select('id', {
+      count: 'exact',
+      head: true
+    }).eq('agent_name', agentName).eq('sender', fromSender).eq('is_read', false);
+    return error ? 0 : count || 0;
+  } catch (e) {
+    return 0;
+  }
+}
 async function fetchAgentMessages(agentName) {
   try {
     const {
@@ -2520,7 +2537,7 @@ function ChatBox({
   }, [agentName, senderRole]);
   useEffect(() => {
     loadMessages();
-    const poll = setInterval(() => {
+    const poll = visInterval(() => {
       fetchAgentMessages(agentName).then(msgs => {
         setMessages(prev => {
           if (senderRole === 'agent') {
@@ -2630,17 +2647,14 @@ function AdminNotesBanner({
       setNote(n);
       setLoading(false);
     });
-    const poll = setInterval(() => fetchAdminNote(agentName).then(n => setNote(n)), 60000);
+    const poll = visInterval(() => fetchAdminNote(agentName).then(n => setNote(n)), 180000);
     return () => clearInterval(poll);
   }, [agentName]);
   useEffect(() => {
     if (chatOpen) return;
-    const checkUnread = () => fetchAgentMessages(agentName).then(msgs => {
-      const u = msgs.filter(m => m.sender === 'admin' && !m.is_read).length;
-      setUnread(u);
-    });
+    const checkUnread = () => fetchUnreadCount(agentName, 'admin').then(setUnread);
     checkUnread();
-    const poll = setInterval(checkUnread, 15000);
+    const poll = visInterval(checkUnread, 60000);
     return () => clearInterval(poll);
   }, [agentName, chatOpen]);
   const handleOpenChat = () => {
@@ -2698,11 +2712,9 @@ function AdminNoteEditor({
   }, [agentName]);
   useEffect(() => {
     if (chatOpen) return;
-    const checkUnread = () => fetchAgentMessages(agentName).then(msgs => {
-      setUnread(msgs.filter(m => m.sender === 'agent' && !m.is_read).length);
-    });
+    const checkUnread = () => fetchUnreadCount(agentName, 'agent').then(setUnread);
     checkUnread();
-    const poll = setInterval(checkUnread, 15000);
+    const poll = visInterval(checkUnread, 60000);
     return () => clearInterval(poll);
   }, [agentName, chatOpen]);
   const save = async () => {
@@ -3747,7 +3759,7 @@ function NotesPanel({
         if (payload && payload.new) applyRemote(payload.new.note);
       }).subscribe();
     } catch {}
-    const poll = setInterval(pull, 6000);
+    const poll = visInterval(pull, 30000);
     setTimeout(() => taRef.current && taRef.current.focus(), 50);
     return () => {
       alive = false;
@@ -3936,11 +3948,26 @@ function DeletePasswordModal({
 function useRegLinks(session) {
   const [links, setLinks] = useState([]);
   const load = useCallback(() => coalesce('reglinks', async () => {
+    try {
+      const c = JSON.parse(localStorage.getItem('__crm_reglinks') || 'null');
+      if (c && Date.now() - c.t < 900000) {
+        setLinks(c.d);
+        return;
+      }
+    } catch {}
     const {
       data,
       error
     } = await supabase.from('lead_registration_links').select('id,name,url,sort_order').order('sort_order').order('created_at');
-    if (!error) setLinks(data || []);
+    if (!error) {
+      setLinks(data || []);
+      try {
+        localStorage.setItem('__crm_reglinks', JSON.stringify({
+          t: Date.now(),
+          d: data || []
+        }));
+      } catch {}
+    }
   }, 5000), []);
   useEffect(() => {
     if (session) load();
@@ -3949,6 +3976,9 @@ function useRegLinks(session) {
     links,
     reload: () => {
       __lastRun['reglinks'] = 0;
+      try {
+        localStorage.removeItem('__crm_reglinks');
+      } catch {}
       return load();
     }
   };
@@ -4768,7 +4798,8 @@ function AdminApp() {
   }, [rescheduleFromStored]);
   useEffect(() => {
     if (!session) return;
-    if (!propsLoadedRef.current || view === 'library' || view === 'add' || view === 'admin') {
+    if (!propsLoadedRef.current || view === 'library' || view === 'add') {
+      if (view !== 'dashboard') __lastRun['props'] = 0;
       propsLoadedRef.current = true;
       fetchProperties();
     }
@@ -4795,7 +4826,7 @@ function AdminApp() {
     if (!isKnownAgent) return false;
     return l.__cat === 'website' ? !l.psa_agent_name || l.psa_agent_name === agentName : l.psa_agent_name === agentName;
   };
-  const isSearching = searchTerm.trim().length >= 2;
+  const isSearching = searchTerm.trim().length >= 3;
   useEffect(() => {
     const h = e => {
       document.querySelectorAll('details.sched-dd[open]').forEach(d => {
@@ -4805,41 +4836,81 @@ function AdminApp() {
     document.addEventListener('click', h);
     return () => document.removeEventListener('click', h);
   }, []);
+  const searchCache = useRef({
+    map: {},
+    last: null
+  });
   useEffect(() => {
     const t = searchTerm.trim();
-    if (t.length < 2 || !session) {
+    if (t.length < 3 || !session) {
       setSearchRes([]);
+      setSearching(false);
+      return;
+    }
+    const key = t.toLowerCase();
+    const C = searchCache.current;
+    const cached = C.map[key];
+    if (cached && Date.now() - cached.t < 120000) {
+      setSearchRes(cached.rows);
+      setSearching(false);
+      return;
+    }
+    if (C.last && C.last.complete && key.startsWith(C.last.key) && Date.now() - C.last.t < 120000) {
+      const digits = key.replace(/\D/g, '');
+      const rows = C.last.rows.filter(l => (l.customer_name || '').toLowerCase().includes(key) || (l.phone_number || '').toLowerCase().includes(key) || digits.length >= 3 && (l.phone_number || '').replace(/\D/g, '').includes(digits) || (l.project_interested_in || '').toLowerCase().includes(key) || (l.add_note || '').toLowerCase().includes(key));
+      setSearchRes(rows);
       setSearching(false);
       return;
     }
     setSearching(true);
     const tok = ++searchTok.current;
     const h = setTimeout(async () => {
-      const q = t.replace(/[%,()*\\]/g, ' ').trim();
-      const digits = t.replace(/\D/g, '');
-      const parts = ['customer_name.ilike.%' + q + '%', 'phone_number.ilike.%' + q + '%', 'project_interested_in.ilike.%' + q + '%', 'add_note.ilike.%' + q + '%'];
-      if (digits.length >= 3) parts.push('phone_number.ilike.%' + digits + '%');
-      const orStr = parts.join(',');
-      const run = tb => sbRetry(() => supabase.from(tb).select('*').or('is_hidden.is.null,is_hidden.eq.false').or(orStr).order('created_at', {
-        ascending: false
-      }).limit(150));
-      const [a, b] = await Promise.all([run('leads'), run('bulk_leads')]);
-      if (tok !== searchTok.current) return;
+      const LIMIT = 100;
       const tag = (rows, tb) => (rows || []).filter(l => !isGone(l)).map(l => ({
         ...l,
         __table: tb,
         __cat: tb === 'bulk_leads' ? 'bulk' : !l.lead_source || l.lead_source.trim() === '' || l.lead_source.toLowerCase().includes('website') ? 'website' : 'manual'
       }));
-      const all = tag(a.data, 'leads').concat(tag(b.data, 'bulk_leads')).sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)));
+      let all = null;
+      const r = await sbRetry(() => supabase.rpc('search_leads', {
+        p_q: t,
+        p_limit: LIMIT
+      }));
+      if (r && !r.error && Array.isArray(r.data)) all = r.data.map(l => ({
+        ...l,
+        __cat: l.__table === 'bulk_leads' ? 'bulk' : !l.lead_source || String(l.lead_source).trim() === '' || String(l.lead_source).toLowerCase().includes('website') ? 'website' : 'manual'
+      })).filter(l => !isGone(l));else {
+        const q = t.replace(/[%,()*\\]/g, ' ').trim();
+        const digits = t.replace(/\D/g, '');
+        const parts = ['customer_name.ilike.%' + q + '%', 'phone_number.ilike.%' + q + '%', 'project_interested_in.ilike.%' + q + '%', 'add_note.ilike.%' + q + '%'];
+        if (digits.length >= 3) parts.push('phone_number.ilike.%' + digits + '%');
+        const orStr = parts.join(',');
+        const run = tb => sbRetry(() => supabase.from(tb).select('*').or('is_hidden.is.null,is_hidden.eq.false').or(orStr).order('created_at', {
+          ascending: false
+        }).limit(LIMIT));
+        const [a, b] = await Promise.all([run('leads'), run('bulk_leads')]);
+        all = tag(a.data, 'leads').concat(tag(b.data, 'bulk_leads')).sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)));
+      }
+      if (tok !== searchTok.current) return;
+      C.map[key] = {
+        t: Date.now(),
+        rows: all
+      };
+      C.last = {
+        key,
+        t: Date.now(),
+        rows: all,
+        complete: all.length < LIMIT
+      };
       setSearchRes(all);
       setSearching(false);
-    }, 350);
+    }, 650);
     return () => clearTimeout(h);
   }, [searchTerm, session]);
   const leadsRef = useRef([]);
   leadsRef.current = leads;
   function fetchLeads(silent = false) {
-    return coalesce('leads:' + leadCategory, () => fetchLeadsRun(silent), silent ? 4000 : 0);
+    return coalesce('leads:' + leadCategory, () => fetchLeadsRun(silent), silent ? 30000 : 2500);
   }
   async function fetchLeadsRun(silent = false) {
     const cat = leadCategory;
@@ -4877,7 +4948,7 @@ function AdminApp() {
     if (!silent) setLoading(false);
   }
   function fetchLightRows() {
-    return coalesce('light', fetchLightRowsRun, 8000);
+    return coalesce('light', fetchLightRowsRun, 60000);
   }
   async function fetchLightRowsRun() {
     const COLS = {
@@ -5011,12 +5082,12 @@ function AdminApp() {
     if (!session || view !== 'dashboard' || !agentName) return;
     let last = Date.now();
     const sync = () => {
-      if (document.visibilityState !== 'visible' || Date.now() - last < 20000) return;
+      if (document.visibilityState !== 'visible' || Date.now() - last < 60000) return;
       last = Date.now();
       fetchLeads(true);
       fetchLightRows();
     };
-    const t = setInterval(sync, 90000);
+    const t = setInterval(sync, 300000);
     document.addEventListener('visibilitychange', sync);
     return () => {
       clearInterval(t);
@@ -5070,13 +5141,15 @@ function AdminApp() {
       setAllManualAdmin(websiteData.filter(l => l.lead_source && !l.lead_source.toLowerCase().includes('website')));
     }, 10000);
   }
-  async function fetchProperties() {
-    const {
-      data
-    } = await sbRetry(() => supabase.from('properties').select('*').order('display_order', {
-      ascending: true
-    }));
-    setProperties(data || []);
+  function fetchProperties() {
+    return coalesce('props', async () => {
+      const {
+        data
+      } = await sbRetry(() => supabase.from('properties').select('*').order('display_order', {
+        ascending: true
+      }));
+      setProperties(data || []);
+    }, 600000);
   }
   async function ensureOwnership(lead) {
     if (isAdminUser || catOf(lead) !== 'website' || lead.psa_agent_name && lead.psa_agent_name !== '' || !isKnownAgent) return lead;
@@ -5164,8 +5237,10 @@ function AdminApp() {
     } = await safeUpdate(table, lead.id, updates);
     if (error) {
       alert('Save error: ' + error.message);
+      __lastRun['leads:' + leadCategory] = 0;
       fetchLeads();
     } else if (field === 'psa_agent_name') setTimeout(() => {
+      __lastRun['leads:' + leadCategory] = 0;
       fetchLeads(true);
       __lastRun['light'] = 0;
       fetchLightRows();
@@ -5404,6 +5479,17 @@ function AdminApp() {
   };
   const savePushSub = async sub => {
     const j = sub.toJSON();
+    const sig = j.endpoint.slice(-24) + '|' + (isAdminUser ? 'admin' : agentName) + '|' + userEmail;
+    try {
+      const c = JSON.parse(localStorage.getItem('__crm_push_saved') || 'null');
+      if (c && c.sig === sig && Date.now() - c.t < 7 * 86400000) return;
+    } catch {}
+    try {
+      localStorage.setItem('__crm_push_saved', JSON.stringify({
+        sig,
+        t: Date.now()
+      }));
+    } catch {}
     await supabase.from('push_subscriptions').upsert({
       endpoint: j.endpoint,
       user_id: session.user.id,
